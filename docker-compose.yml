@@ -40,7 +40,7 @@ services:
 
   ingestion:
     build: .
-    image: bike-ingestion:phase2
+    image: bike-ingestion:phase3
     container_name: bike_ingestion
     restart: "no"          # runs once and exits; re-run with: docker compose run --rm ingestion
     environment:
@@ -60,9 +60,96 @@ services:
     networks:
       - bike_net
 
+  # --- Phase 4: Kestra's own metadata database -------------------------
+  # Kestra needs its OWN database. Do NOT point it at the project's
+  # bike_sharing DB — Kestra would create its tables there. A second
+  # Postgres service is the reliable option: the project's postgres
+  # volume was already initialised as bike_sharing/bike_user, and the
+  # Postgres image only creates one DB/user on first init.
+  # Pinned to postgres:16-alpine (same as the project DB). The official
+  # Kestra compose file uses postgres:18 — do NOT copy that here: a
+  # volume initialised on 16 cannot be opened by 17/18.
+  kestra-postgres:
+    image: postgres:16-alpine
+    container_name: bike_kestra_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kestra
+      POSTGRES_USER: kestra
+      POSTGRES_PASSWORD: k3str4
+    volumes:
+      - kestra-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kestra -d kestra"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - bike_net
+
+  # --- Phase 4: Kestra orchestrator ------------------------------------
+  # Kestra 2.0, pinned (not `latest` — latest silently changes major
+  # version; 2.0 renamed several 1.x task types). Full image, not
+  # -slim, so the script + Docker plugins are already included.
+  # Needs at least 4 GiB RAM / 2 vCPUs in Docker Desktop.
+  # Access the UI at http://localhost:8080 (see docs/phase4_notes.md).
+  kestra:
+    image: kestra/kestra:v2.0
+    container_name: bike_kestra
+    restart: unless-stopped
+    stop_grace_period: 6m
+    user: "root"  # development only; needed to access /var/run/docker.sock
+    command: server standalone --flow-path /flows
+    environment:
+      # SECRET_POSTGRES_PASSWORD is base64 of ${POSTGRES_PASSWORD}.
+      # Generate it: echo -n 'your_password' | base64
+      # PowerShell: [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('your_password'))
+      # Kestra OSS secrets read SECRET_* env vars at startup only —
+      # restart Kestra after changing .env.
+      SECRET_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD_B64:-}
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://kestra-postgres:5432/kestra
+            driverClassName: org.postgresql.Driver
+            username: kestra
+            password: k3str4
+        kestra:
+          repository:
+            type: postgres
+          storage:
+            type: local
+            local:
+              base-path: "/app/storage"
+          queue:
+            type: postgres
+          tasks:
+            tmp-dir:
+              path: /tmp/kestra-wd/tmp
+          plugins:
+            configurations:
+              - type: io.kestra.plugin.scripts.runner.docker.Docker
+                values:
+                  volume-enabled: true
+          url: http://localhost:8080/
+    ports:
+      - "${KESTRA_PORT:-8080}:8080"
+    volumes:
+      - kestra-data:/app/storage
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/kestra-wd:/tmp/kestra-wd
+      - ./flows:/flows
+    depends_on:
+      kestra-postgres:
+        condition: service_healthy
+    networks:
+      - bike_net
+
 volumes:
   postgres_data:
   pgadmin_data:
+  kestra-postgres-data:
+  kestra-data:
 
 networks:
   bike_net:

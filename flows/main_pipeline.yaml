@@ -1,0 +1,146 @@
+# Phase 4: end-to-end bike-sharing pipeline, orchestrated by Kestra 2.0.
+#
+# Flow: ingest -> clean -> load -> views -> quality_checks
+# Loaded automatically on Kestra start via `--flow-path /flows`
+# (see the kestra service in docker-compose.yml).
+#
+# Design decisions (see docs/phase4_notes.md for the full reasoning):
+# - Every step reuses the exact Python module the team already runs by
+#   hand (scripts/ingest.py, clean.py, load_core.py, run_sql.py,
+#   run_quality_checks.py). No SQL is duplicated in this YAML and no
+#   JDBC / namespace-file upload is needed: the SQL files are baked
+#   into the bike-ingestion image, and the Python tasks run them.
+# - Script tasks run in the Docker task runner, in the
+#   bike-ingestion:phase3 image (pullPolicy NEVER — it is built locally
+#   by `docker compose build`). The Process runner is NOT used: the
+#   Kestra JVM image has no Python / psycopg2.
+# - Script-task containers are launched by the Docker daemon, not by
+#   Compose, so they do NOT automatically join bike_net. networkMode
+#   is set to the Compose network name below — CONFIRM it on the lab
+#   machine with `docker network ls` (expected:
+#   bike-sharing-pipeline_bike_net, from `name: bike-sharing-pipeline`
+#   + network `bike_net` in docker-compose.yml). If it is wrong, the
+#   tasks fail with "could not translate host name postgres".
+# - The Postgres password reaches the tasks via Kestra secrets:
+#   secret('POSTGRES_PASSWORD') reads the base64 env var
+#   SECRET_POSTGRES_PASSWORD on the kestra container (set in
+#   docker-compose.yml from ${POSTGRES_PASSWORD_B64} in .env).
+#   Generate it with:  echo -n 'your_password' | base64
+#   (PowerShell: [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('your_password')))
+# - Idempotency is in the tasks, not in Kestra: ingestion and the fact
+#   load are TRUNCATE + INSERT in one transaction, dimensions use
+#   ON CONFLICT, views are CREATE OR REPLACE. A second run therefore
+#   produces the same row counts — prove it live (see phase4_notes.md).
+# - No retry on quality_checks: a retry would mask a real failure.
+#   Ingestion gets a retry because it downloads from the internet.
+# - Kestra version is pinned to v2.0 (not `latest`): `latest` silently
+#   changes major version, and 2.0 renamed several 1.x task types.
+id: main_pipeline
+namespace: bike_sharing
+description: "Bike-sharing: ingestion -> cleaning -> PostgreSQL load -> views -> SQL quality checks"
+
+variables:
+  pg_user: bike_user
+  pg_db: bike_sharing
+
+tasks:
+  - id: ingest
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Phase 2: UCI zip -> staging.stg_bike_hourly (TRUNCATE + INSERT, idempotent)"
+    containerImage: bike-ingestion:phase3
+    pythonVersion: "3.12"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: bike-sharing-pipeline_bike_net
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT_INTERNAL: "5432"
+      POSTGRES_USER: "{{ vars.pg_user }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      POSTGRES_DB: "{{ vars.pg_db }}"
+    commands:
+      - cd /app && python -m scripts.ingest
+    retry:
+      type: constant
+      maxAttempts: 3
+      interval: PT10S
+
+  - id: clean
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Phase 3: pre-load checks + clean staging -> staging.clean_bike_hourly (17,379 rows expected)"
+    containerImage: bike-ingestion:phase3
+    pythonVersion: "3.12"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: bike-sharing-pipeline_bike_net
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT_INTERNAL: "5432"
+      POSTGRES_USER: "{{ vars.pg_user }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      POSTGRES_DB: "{{ vars.pg_db }}"
+    commands:
+      - cd /app && python -m scripts.clean
+
+  - id: load_core
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Phase 3: load clean data -> core.dim_date + core.fact_rentals (TRUNCATE + INSERT, idempotent)"
+    containerImage: bike-ingestion:phase3
+    pythonVersion: "3.12"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: bike-sharing-pipeline_bike_net
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT_INTERNAL: "5432"
+      POSTGRES_USER: "{{ vars.pg_user }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      POSTGRES_DB: "{{ vars.pg_db }}"
+    commands:
+      - cd /app && python -m scripts.load_core
+
+  - id: create_views
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Phase 3: apply sql/02_marts_views.sql (CREATE OR REPLACE VIEW, idempotent)"
+    containerImage: bike-ingestion:phase3
+    pythonVersion: "3.12"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: bike-sharing-pipeline_bike_net
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT_INTERNAL: "5432"
+      POSTGRES_USER: "{{ vars.pg_user }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      POSTGRES_DB: "{{ vars.pg_db }}"
+    commands:
+      - cd /app && python -m scripts.run_sql sql/02_marts_views.sql
+
+  - id: quality_checks
+    type: io.kestra.plugin.scripts.python.Commands
+    description: "Phase 3: sql/04_quality_checks.sql via run_quality_checks.py — RAISE EXCEPTION + exit 1 on failure"
+    containerImage: bike-ingestion:phase3
+    pythonVersion: "3.12"
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: NEVER
+      networkMode: bike-sharing-pipeline_bike_net
+    env:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT_INTERNAL: "5432"
+      POSTGRES_USER: "{{ vars.pg_user }}"
+      POSTGRES_PASSWORD: "{{ secret('POSTGRES_PASSWORD') }}"
+      POSTGRES_DB: "{{ vars.pg_db }}"
+    commands:
+      - cd /app && python -m scripts.run_quality_checks
+
+triggers:
+  - id: daily
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 7 * * *"
+    timezone: Africa/Cairo
+    description: "Daily at 07:00 Cairo time. Schedules default to UTC, so timezone is set explicitly."

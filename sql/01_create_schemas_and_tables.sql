@@ -131,3 +131,59 @@ CREATE TABLE IF NOT EXISTS core.fact_rentals (
     CONSTRAINT chk_total CHECK (total_rentals = casual + registered),
     CONSTRAINT uq_date_hour UNIQUE (date_key, hour_of_day)
 );
+
+-- ==========================================
+-- PHASE 3: CLEANED STAGING + RUN LOGS
+-- ==========================================
+-- staging.clean_bike_hourly is the typed, cleaned copy of the raw table.
+-- The raw table is never modified. Cleaning rules live in
+-- scripts/cleaning_rules.py; this table is its output.
+CREATE TABLE IF NOT EXISTS staging.clean_bike_hourly (
+    instant            INTEGER PRIMARY KEY,
+    dteday             DATE NOT NULL,
+    season             SMALLINT NOT NULL CHECK (season BETWEEN 1 AND 4),
+    yr                 SMALLINT NOT NULL CHECK (yr BETWEEN 0 AND 1),
+    mnth               SMALLINT NOT NULL CHECK (mnth BETWEEN 1 AND 12),
+    hr                 SMALLINT NOT NULL CHECK (hr BETWEEN 0 AND 23),
+    holiday            BOOLEAN NOT NULL,
+    weekday            SMALLINT NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+    workingday         BOOLEAN NOT NULL,
+    weathersit         SMALLINT NOT NULL CHECK (weathersit BETWEEN 1 AND 4),  -- FK is enforced on core.fact_rentals; no FK here so this table can be created before core.dim_weather
+    temp_c             NUMERIC(5,2),
+    feels_like_c       NUMERIC(5,2),
+    humidity_pct       NUMERIC(5,2),
+    wind_speed         NUMERIC(5,2),
+    casual             INTEGER NOT NULL CHECK (casual >= 0),
+    registered         INTEGER NOT NULL CHECK (registered >= 0),
+    cnt                INTEGER NOT NULL CHECK (cnt >= 0),
+    hum_was_zero       BOOLEAN NOT NULL DEFAULT FALSE,
+    atemp_was_zero     BOOLEAN NOT NULL DEFAULT FALSE,
+    windspeed_was_zero BOOLEAN NOT NULL DEFAULT FALSE,
+    CONSTRAINT chk_clean_total CHECK (cnt = casual + registered),
+    CONSTRAINT uq_clean_date_hour UNIQUE (dteday, hr)
+);
+CREATE INDEX IF NOT EXISTS idx_clean_dteday ON staging.clean_bike_hourly (dteday);
+
+CREATE TABLE IF NOT EXISTS audit.cleaning_log (
+    log_id               BIGSERIAL PRIMARY KEY,
+    started_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at          TIMESTAMPTZ,
+    status               TEXT NOT NULL,
+    raw_count            INTEGER,
+    clean_count          INTEGER,
+    rejected_count       INTEGER,
+    hum_null_count       INTEGER,
+    atemp_null_count     INTEGER,
+    windspeed_zero_count INTEGER,
+    error_message        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit.quality_check_log (
+    log_id        BIGSERIAL PRIMARY KEY,
+    checked_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    check_name    TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    actual_value  INTEGER,
+    expected_value INTEGER,
+    error_message TEXT
+);
